@@ -1,0 +1,105 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build KHORAM TV AI CHAT APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # The repository contains the app as a ZIP upload. Extract it BEFORE
+      # dependency setup so package.json and the source tree are available.
+      - name: Locate and extract app source ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="$(find "$GITHUB_WORKSPACE" -maxdepth 1 -type f \
+            \( -iname 'KHORAM-TV-AI-CHAT*.zip' -o -iname '*KHORAM*SOURCE*.zip' \) \
+            -print -quit)"
+          if [[ -z "$ARCHIVE" ]]; then
+            echo "No KHORAM-TV-AI-CHAT source ZIP was found in the repository root."
+            echo "Upload the complete source ZIP to the root of this repository, then rerun this workflow."
+            exit 1
+          fi
+          EXTRACT_DIR="$RUNNER_TEMP/khoram-source"
+          mkdir -p "$EXTRACT_DIR" "$GITHUB_WORKSPACE/app"
+          unzip -q "$ARCHIVE" -d "$EXTRACT_DIR"
+          APP_FILE="$(find "$EXTRACT_DIR" -type f -path '*/src/App.tsx' -print -quit)"
+          if [[ -z "$APP_FILE" ]]; then
+            echo "The ZIP does not contain src/App.tsx. Please upload the complete project archive."
+            exit 1
+          fi
+          PROJECT_ROOT="$(dirname "$(dirname "$APP_FILE")")"
+          test -f "$PROJECT_ROOT/package.json"
+          test -f "$PROJECT_ROOT/capacitor.config.ts"
+          test -f "$PROJECT_ROOT/index.html"
+          cp -a "$PROJECT_ROOT"/. "$GITHUB_WORKSPACE/app"/
+          echo "App source extracted to $GITHUB_WORKSPACE/app"
+          echo "Project files:"
+          ls -la "$GITHUB_WORKSPACE/app"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Check Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "ANDROID_HOME=${ANDROID_HOME:-not-set}"
+          if [[ -z "${ANDROID_HOME:-}" && -z "${ANDROID_SDK_ROOT:-}" ]]; then
+            echo "Android SDK is not available on this runner."
+            exit 1
+          fi
+
+      - name: Install app dependencies
+        working-directory: app
+        run: npm install --no-audit --no-fund
+
+      - name: Build web app
+        working-directory: app
+        env:
+          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+        run: |
+          npm run build
+          test -f dist/index.html
+          if [[ -z "$VITE_API_BASE_URL" ]]; then
+            echo "::warning::VITE_API_BASE_URL is not configured. The APK will build, but AI chat and image generation will not connect until this repository secret is set and the APK is rebuilt."
+          fi
+
+      - name: Add Android platform
+        working-directory: app
+        run: npx cap add android
+
+      - name: Sync Capacitor Android project
+        working-directory: app
+        run: npx cap sync android
+
+      - name: Build debug APK
+        working-directory: app/android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: KHORAM-TV-AI-CHAT-debug-apk
+          path: app/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
